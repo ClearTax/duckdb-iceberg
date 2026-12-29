@@ -439,11 +439,6 @@ IcebergTransaction &IcebergTransaction::Get(ClientContext &context, Catalog &cat
 	return Transaction::Get(context, catalog).Cast<IcebergTransaction>();
 }
 
-bool IcebergTransaction::StartedBefore(ClientContext &context, timestamp_ms_t timestamp_ms) const {
-	auto transaction_start_ms = IcebergUtils::GetTransactionStartTimeMS(context);
-	return transaction_start_ms < timestamp_ms;
-}
-
 optional_ptr<IcebergTransactionTableState> IcebergTransaction::GetLatestTableState(const IcebergEntryId &table_id) {
 	auto it = current_table_data.find(table_id);
 	if (it == current_table_data.end()) {
