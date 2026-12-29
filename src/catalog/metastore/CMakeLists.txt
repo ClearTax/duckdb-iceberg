@@ -1,4 +1,5 @@
 add_subdirectory(sql)
+add_subdirectory(nessie)
 
 add_library(
   iceberg_catalog_metastore OBJECT

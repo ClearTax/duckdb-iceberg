@@ -1,0 +1,127 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/nessie_v2/conflicts.test
+# description: Concurrent commits to a Nessie catalog: a 409 is retried on top of the new branch head
+# group: [nessie_v2]
+
+require-env CATALOG_TEST_CONFIG_SETUP nessie_mock
+
+require json
+
+include test/sql/init_requires
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140');
+
+statement ok
+CREATE SCHEMA n.conflicts_ns;
+
+statement ok
+CREATE TABLE n.conflicts_ns.t AS SELECT 1 AS i;
+
+# Two appends to the same table from two connections: the later commit is rebased and both rows stay
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO n.conflicts_ns.t VALUES (10);
+
+statement ok con2
+INSERT INTO n.conflicts_ns.t VALUES (100);
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT sum(i) FROM n.conflicts_ns.t;
+----
+111
+
+query I
+SELECT count(*) FROM iceberg_snapshots(n.conflicts_ns.t);
+----
+3
+
+# A create is not retried on a conflict (as for every catalog): it fails, and nothing is applied
+statement error
+CREATE TABLE n.conflicts_ns.t__conflict_once AS SELECT 7 AS i;
+----
+<REGEX>:.*Nessie rejected the commit on branch 'main' because of a concurrent change.*
+
+query I
+SELECT count(*) FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE key = 'conflicts_ns.t__conflict_once';
+----
+0
+
+statement ok
+CREATE TABLE n.conflicts_ns.t__conflict_once AS SELECT 7 AS i;
+
+query I
+SELECT i FROM n.conflicts_ns.t__conflict_once;
+----
+7
+
+# An append that Nessie answers with 409 is retried on top of the new head, without help
+statement ok
+CREATE TABLE n.conflicts_ns.t__conflict_on_update AS SELECT 1 AS i;
+
+statement ok
+SET VARIABLE commit_requests = (SELECT count(*) FROM read_json('http://127.0.0.1:19140/__mock/requests') WHERE path LIKE '%/history/commit');
+
+statement ok
+INSERT INTO n.conflicts_ns.t__conflict_on_update VALUES (2);
+
+query I
+SELECT sum(i) FROM n.conflicts_ns.t__conflict_on_update;
+----
+3
+
+query I
+SELECT count(*) - getvariable('commit_requests') FROM read_json('http://127.0.0.1:19140/__mock/requests') WHERE path LIKE '%/history/commit';
+----
+2
+
+statement ok
+DROP TABLE n.conflicts_ns.t__conflict_on_update;
+
+# A table dropped by another connection can't be committed to
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO n.conflicts_ns.t VALUES (1000);
+
+statement ok con2
+DROP TABLE n.conflicts_ns.t;
+
+statement error con1
+COMMIT;
+----
+<REGEX>:.*(dropped by a concurrent transaction|does not exist).*
+
+# A table created concurrently under the same name: the later create fails
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE n.conflicts_ns.same_name AS SELECT 1 AS i;
+
+statement ok con2
+CREATE TABLE n.conflicts_ns.same_name AS SELECT 2 AS i;
+
+statement error con1
+COMMIT;
+----
+<REGEX>:.*already exists.*
+
+query I
+SELECT i FROM n.conflicts_ns.same_name;
+----
+2
+
+statement ok
+DROP TABLE n.conflicts_ns.same_name;
+
+statement ok
+DROP TABLE n.conflicts_ns.t__conflict_once;
+
+statement ok
+DROP SCHEMA n.conflicts_ns;

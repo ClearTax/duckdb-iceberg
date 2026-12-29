@@ -645,7 +645,7 @@ optional_ptr<CatalogEntry> IcebergTableSet::GetEntry(ClientContext &context, con
 	}
 	iceberg_transaction.tables[table_id] = new_version;
 	auto &state = iceberg_transaction.SetCatalogTableState(new_version);
-	if (iceberg_transaction.StartedBefore(context, table_info.GetMetadata().last_updated_ms)) {
+	if (!table_info.IsCurrentAtTransactionStart(context)) {
 		state.GetOrCreateTransactionInfo(context);
 	}
 	return state.GetInfo().GetSchemaVersion(at);

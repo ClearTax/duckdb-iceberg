@@ -1,0 +1,74 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/nessie_v2/branches.test
+# description: A Nessie catalog reads and commits on the branch it is attached to
+# group: [nessie_v2]
+
+require-env CATALOG_TEST_CONFIG_SETUP nessie_mock
+
+require json
+
+include test/sql/init_requires
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS on_main (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140');
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS on_dev (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140', BRANCH 'dev');
+
+statement ok
+CREATE SCHEMA on_dev.branch_only_on_dev;
+
+statement ok
+CREATE TABLE on_dev.branch_only_on_dev.t AS SELECT range AS i FROM range(3);
+
+query I
+SELECT sum(i) FROM on_dev.branch_only_on_dev.t;
+----
+3
+
+# Nothing of it is on main
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'on_main' AND schema_name = 'branch_only_on_dev';
+----
+0
+
+statement error
+SELECT * FROM on_main.branch_only_on_dev.t;
+----
+<REGEX>:.*does not exist.*
+
+# The commits went to the dev branch
+query II
+SELECT DISTINCT branch, key FROM read_json('http://127.0.0.1:19140/__mock/commits')
+WHERE key LIKE 'branch_only_on_dev%' ORDER BY key;
+----
+dev	branch_only_on_dev
+dev	branch_only_on_dev.t
+
+# The same name can exist on both branches, independently
+statement ok
+CREATE SCHEMA on_main.branch_only_on_dev;
+
+statement ok
+CREATE TABLE on_main.branch_only_on_dev.t AS SELECT 100 AS i;
+
+query II
+SELECT (SELECT sum(i) FROM on_main.branch_only_on_dev.t), (SELECT sum(i) FROM on_dev.branch_only_on_dev.t);
+----
+100	3
+
+statement ok
+DROP TABLE on_dev.branch_only_on_dev.t;
+
+statement ok
+DROP SCHEMA on_dev.branch_only_on_dev;
+
+query I
+SELECT sum(i) FROM on_main.branch_only_on_dev.t;
+----
+100
+
+statement ok
+DROP TABLE on_main.branch_only_on_dev.t;
+
+statement ok
+DROP SCHEMA on_main.branch_only_on_dev;

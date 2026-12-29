@@ -1,0 +1,219 @@
+# name: test/sql/local/catalog_custom_setup/nessie/test_nessie_v2_catalog.test
+# description: CATALOG_TYPE 'nessie' commits through the Nessie v2 API, keeps the snapshot history, and handles names
+#              with '::', interoperating with the Nessie Iceberg REST endpoint of the same server
+# group: [nessie]
+
+require-env NESSIE_SERVER_AVAILABLE
+
+include test/sql/init_requires
+
+require aws
+
+statement ok
+CREATE SECRET storage_secret (
+    TYPE S3,
+    KEY_ID 'minioadmin',
+    SECRET 'minioadmin',
+    ENDPOINT '127.0.0.1:9002',
+    URL_STYLE 'path',
+    USE_SSL 0
+);
+
+statement ok
+CREATE SECRET my_secret (
+    TYPE ICEBERG,
+    CLIENT_ID 'client1',
+    CLIENT_SECRET 's3cr3t',
+    OAUTH2_SCOPE 'catalog sign',
+    OAUTH2_SERVER_URI 'http://127.0.0.1:8080/realms/iceberg/protocol/openid-connect/token'
+);
+
+# Option validation
+
+statement error
+ATTACH 's3://demobucket/nessie_v2' AS nessie (TYPE ICEBERG, CATALOG_TYPE 'nessie', SECRET 'my_secret');
+----
+Missing 'uri' option for a Nessie catalog
+
+statement error
+ATTACH 's3://demobucket/nessie_v2' AS nessie (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19120', SECRET 'my_secret', STAGE_CREATE_TABLES false);
+----
+Unsupported option 'stage_create_tables' for a Nessie catalog
+
+statement error
+ATTACH 's3://demobucket/nessie_v2' AS nessie (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19120', SECRET 'my_secret', BRANCH 'no_such_branch');
+----
+Nessie branch 'no_such_branch' does not exist
+
+# The Iceberg REST URI of the server is accepted too: it shares the server with the v2 API
+statement ok
+ATTACH 's3://demobucket/nessie_v2' AS nessie (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19120/iceberg/', SECRET 'my_secret');
+
+# Clean up after an earlier run that failed half way (the catalog drops namespaces with RESTRICT only)
+statement ok
+CREATE SCHEMA IF NOT EXISTS nessie.nessie_v2_test;
+
+statement ok
+DROP TABLE IF EXISTS nessie.nessie_v2_test."orders::events";
+
+statement ok
+DROP TABLE IF EXISTS nessie.nessie_v2_test."orders::lines";
+
+statement ok
+DROP TABLE IF EXISTS nessie.nessie_v2_test."orders::lines_v2";
+
+statement ok
+DROP SCHEMA nessie.nessie_v2_test;
+
+statement ok
+CREATE SCHEMA nessie.nessie_v2_test;
+
+# Table names with '::', which Nessie's Iceberg REST endpoint rejects
+statement ok
+CREATE TABLE nessie.nessie_v2_test."orders::events" (id INTEGER, v VARCHAR) PARTITIONED BY (id);
+
+statement ok
+INSERT INTO nessie.nessie_v2_test."orders::events" VALUES (1, 'a'), (2, 'b');
+
+statement ok
+INSERT INTO nessie.nessie_v2_test."orders::events" VALUES (3, 'c');
+
+statement ok
+UPDATE nessie.nessie_v2_test."orders::events" SET v = 'bb' WHERE id = 2;
+
+statement ok
+MERGE INTO nessie.nessie_v2_test."orders::events" t
+USING (VALUES (3, 'cc'), (4, 'd')) s(id, v) ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET v = s.v
+WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v);
+
+statement ok
+DELETE FROM nessie.nessie_v2_test."orders::events" WHERE id = 1;
+
+query II
+SELECT id, v FROM nessie.nessie_v2_test."orders::events" ORDER BY id;
+----
+2	bb
+3	cc
+4	d
+
+# Every commit is still in the history: one snapshot per write, each the parent of the next
+query I
+SELECT count(*) FROM iceberg_snapshots(nessie.nessie_v2_test."orders::events");
+----
+5
+
+query I
+SELECT count(*) FROM iceberg_snapshots(nessie.nessie_v2_test."orders::events") WHERE parent_id IS NULL;
+----
+1
+
+query I
+SELECT count(*) FROM iceberg_history(nessie.nessie_v2_test."orders::events");
+----
+5
+
+# Time travel to the first snapshot
+query II
+SELECT id, v FROM nessie.nessie_v2_test."orders::events"
+AT (VERSION => (SELECT snapshot_id FROM iceberg_snapshots(nessie.nessie_v2_test."orders::events") WHERE parent_id IS NULL))
+ORDER BY id;
+----
+1	a
+2	b
+
+# A transaction over two tables is published in one Nessie commit
+statement ok
+CREATE TABLE nessie.nessie_v2_test."orders::lines" (id INTEGER);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO nessie.nessie_v2_test."orders::events" VALUES (5, 'e');
+
+statement ok
+INSERT INTO nessie.nessie_v2_test."orders::lines" VALUES (5);
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM nessie.nessie_v2_test."orders::events"), (SELECT count(*) FROM nessie.nessie_v2_test."orders::lines");
+----
+4	1
+
+# A writer through the REST endpoint of the same server sees the same table and its history
+statement ok
+ATTACH 'warehouse' AS nessie_rest (TYPE ICEBERG, URI 'http://127.0.0.1:19120/iceberg/', ACCESS_DELEGATION_MODE 'none', SECRET 'my_secret');
+
+query I
+SELECT count(*) FROM nessie_rest.nessie_v2_test."orders::events";
+----
+4
+
+query I
+SELECT count(*) FROM iceberg_snapshots(nessie_rest.nessie_v2_test."orders::events");
+----
+6
+
+statement ok
+DETACH nessie_rest;
+
+# Snapshot expiry, which Nessie's REST endpoint rejects (remove-snapshots), works: the v2 commit only moves the pointer
+query II
+SELECT * FROM iceberg_expire_snapshots('nessie.nessie_v2_test."orders::events"', older_than => TIMESTAMP '2999-01-01', retain_last => 1);
+----
+5	1
+
+query I
+SELECT count(*) FROM iceberg_snapshots(nessie.nessie_v2_test."orders::events");
+----
+1
+
+query I
+SELECT count(*) FROM nessie.nessie_v2_test."orders::events";
+----
+4
+
+# Rename keeps the table (and its Nessie content id)
+statement ok
+ALTER TABLE nessie.nessie_v2_test."orders::lines" RENAME TO "orders::lines_v2";
+
+query I
+SELECT count(*) FROM nessie.nessie_v2_test."orders::lines_v2";
+----
+1
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'nessie' AND schema_name = 'nessie_v2_test' ORDER BY ALL;
+----
+orders::events
+orders::lines_v2
+
+# A namespace with tables cannot be dropped without CASCADE
+statement error
+DROP SCHEMA nessie.nessie_v2_test;
+----
+not empty
+
+statement ok
+DROP TABLE nessie.nessie_v2_test."orders::events";
+
+statement ok
+DROP TABLE nessie.nessie_v2_test."orders::lines_v2";
+
+statement ok
+DROP SCHEMA nessie.nessie_v2_test;
+
+statement ok
+DETACH nessie;
+
+# Re-attaching sees the drops
+statement ok
+ATTACH 's3://demobucket/nessie_v2' AS nessie (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19120', SECRET 'my_secret');
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'nessie' AND schema_name = 'nessie_v2_test';
+----
+0

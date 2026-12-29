@@ -102,7 +102,6 @@ public:
 	                                                       IcebergTableStatus status);
 	IcebergTransactionTableState &GetOrCreateTransactionTableState(ClientContext &context, const IcebergTable &table);
 	IcebergTransactionTableState &SetLatestTableState(const IcebergEntryId &table_id, IcebergTableStatus status);
-	bool StartedBefore(ClientContext &context, timestamp_ms_t timestamp_ms) const;
 	IcebergTransactionAlterUpdate &GetOrCreateAlter();
 	IcebergTable &DeleteTable(ClientContext &context, IcebergTable &table);
 	IcebergTable &RenameTable(ClientContext &context, IcebergTable &table, const string &new_name);
