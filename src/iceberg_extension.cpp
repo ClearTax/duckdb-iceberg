@@ -160,7 +160,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption(
 	    METADATA_LOG_CLOCK_SKEW_CONFIG_VARIABLE,
 	    "Clock-skew allowance in milliseconds when iceberg_use_metadata_log is enabled. Table metadata up to this "
-	    "far after transaction start is considered visible. Set to 0 for strict timestamp comparisons.",
+	    "far after transaction start is considered visible. Set to 0 for strict timestamp comparisons. Commits this "
+	    "process published through a SQL catalog are compared by their exact publish time instead.",
 	    LogicalType::BIGINT, Value::BIGINT(DEFAULT_METADATA_LOG_CLOCK_SKEW_MS), SetMetadataLogClockSkew,
 	    SetScope::GLOBAL);
 	config.AddExtensionOption(

@@ -4,6 +4,8 @@
 #include "storage/metadata/iceberg_table_metadata_io.hpp"
 #include "common/iceberg_location.hpp"
 #include "catalog/catalog_entry/table/iceberg_table.hpp"
+#include "catalog/iceberg_commit_times.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception.hpp"
@@ -911,28 +913,41 @@ IcebergTable IcebergTable::Copy() const {
 	auto clone = IcebergTable(catalog, schema, name, GetMetadataOwner());
 	clone.config = config;
 	clone.initialization_source = initialization_source;
+	clone.metadata_location = metadata_location;
 	clone.storage_credentials = storage_credentials;
 	return clone;
 }
 
-IcebergTableMetadata IcebergTable::CreateMetadataFromLog(ClientContext &context, timestamp_ms_t transaction_start_ms,
+//! Whether the metadata file at 'metadata_location', current since 'updated_ms', was current when a transaction began.
+//! A commit of this process is compared by its exact publish time: last-updated-ms can't order a commit in the
+//! millisecond the transaction began. Other writers' commits fall back to last-updated-ms and the clock-skew allowance.
+static bool CurrentAtTransactionStart(const string &metadata_location, timestamp_ms_t updated_ms,
+                                      timestamp_t transaction_start, timestamp_ms_t metadata_cutoff_ms) {
+	auto published = IcebergCommitTimes::Lookup(metadata_location);
+	if (published) {
+		return *published <= transaction_start;
+	}
+	return updated_ms <= metadata_cutoff_ms;
+}
+
+IcebergTableMetadata IcebergTable::CreateMetadataFromLog(ClientContext &context, timestamp_t transaction_start,
                                                          timestamp_ms_t metadata_cutoff_ms) const {
 	auto &log = GetMetadata().metadata_log;
 
 	optional_idx log_item_index;
 	for (idx_t i = log.size(); i-- > 0;) {
-		if (log[i].timestamp_ms <= metadata_cutoff_ms) {
+		if (CurrentAtTransactionStart(log[i].metadata_file, log[i].timestamp_ms, transaction_start,
+		                              metadata_cutoff_ms)) {
 			log_item_index = i;
 			break;
 		}
 	}
 	if (!log_item_index.IsValid()) {
-		auto timestamp = duckdb::Cast::Operation<timestamp_ms_t, timestamp_t>(transaction_start_ms);
 		throw InvalidConfigurationException(
 		    "Cannot reconstruct table '%s' at the transaction start (%s) because its metadata-log has no entry from "
 		    "that time or earlier, including the clock-skew allowance. Set iceberg_use_metadata_log = false to accept "
 		    "the latest table state resolved by this transaction instead",
-		    GetEntryId().ToString(), Timestamp::ToString(timestamp));
+		    GetEntryId().ToString(), Timestamp::ToString(transaction_start));
 	}
 
 	auto &fs = FileSystem::GetFileSystem(context);
@@ -947,8 +962,9 @@ IcebergTableMetadata IcebergTable::CreateMetadataFromLog(ClientContext &context,
 	return IcebergTableMetadata::FromTableMetadata(parsed_metadata, GetMetadata().GetLocation());
 }
 
-IcebergTable IcebergTable::Copy(ClientContext &context) const {
-	auto ret = Copy();
+//! The latest last-updated-ms that counts as current at the transaction's start: the start plus the clock-skew
+//! allowance
+static timestamp_ms_t MetadataCutoff(ClientContext &context) {
 	auto transaction_start_ms = IcebergUtils::GetTransactionStartTimeMS(context);
 	auto clock_skew_ms = DEFAULT_METADATA_LOG_CLOCK_SKEW_MS;
 	Value val;
@@ -959,10 +975,23 @@ IcebergTable IcebergTable::Copy(ClientContext &context) const {
 	if (!TryAddOperator::Operation(transaction_start_ms.value, clock_skew_ms, metadata_cutoff_ms.value)) {
 		metadata_cutoff_ms.value = NumericLimits<int64_t>::Maximum();
 	}
+	return metadata_cutoff_ms;
+}
 
-	if (GetMetadata().last_updated_ms <= metadata_cutoff_ms) {
+bool IcebergTable::IsCurrentAtTransactionStart(ClientContext &context) const {
+	auto transaction_start = MetaTransaction::Get(context).GetCurrentTransactionStartTimestamp();
+	return CurrentAtTransactionStart(metadata_location ? *metadata_location : string(), GetMetadata().last_updated_ms,
+	                                 transaction_start, MetadataCutoff(context));
+}
+
+IcebergTable IcebergTable::Copy(ClientContext &context) const {
+	auto ret = Copy();
+	if (IsCurrentAtTransactionStart(context)) {
 		return ret;
 	}
+	auto transaction_start = MetaTransaction::Get(context).GetCurrentTransactionStartTimestamp();
+	auto metadata_cutoff_ms = MetadataCutoff(context);
+	Value val;
 	bool use_metadata_log = true;
 	if (context.TryGetCurrentSetting("iceberg_use_metadata_log", val)) {
 		if (!val.IsNull() && val.type().id() == LogicalTypeId::BOOLEAN) {
@@ -983,7 +1012,8 @@ IcebergTable IcebergTable::Copy(ClientContext &context) const {
 
 	LoadCredentials(context);
 	ret.table_metadata = make_shared_ptr<const IcebergTableMetadata>(
-	    ret.CreateMetadataFromLog(context, transaction_start_ms, metadata_cutoff_ms));
+	    ret.CreateMetadataFromLog(context, transaction_start, metadata_cutoff_ms));
+	ret.metadata_location.reset();
 	return ret;
 }
 
@@ -1057,6 +1087,7 @@ void IcebergTable::InitializeFromCatalogResponse(ClientContext &context,
 
 void IcebergTable::SetLoadTableResult(shared_ptr<const IcebergLoadedTable> response) {
 	initialization_source = std::move(response);
+	metadata_location = initialization_source->GetMetadataLocation();
 	auto &access = initialization_source->GetAccess();
 	config = access.config;
 	storage_credentials = access.storage_credentials;
