@@ -40,9 +40,16 @@ SELECT count(*) FROM iceberg_snapshots(n.conflicts_ns.t);
 ----
 3
 
-# Nessie answers a commit with 409 once; the retry succeeds
-statement ok
-SET VARIABLE commit_requests = (SELECT count(*) FROM read_json('http://127.0.0.1:19140/__mock/requests') WHERE path LIKE '%/history/commit');
+# A create is not retried on a conflict (as for every catalog): it fails, and nothing is applied
+statement error
+CREATE TABLE n.conflicts_ns.t__conflict_once AS SELECT 7 AS i;
+----
+<REGEX>:.*Nessie rejected the commit on branch 'main' because of a concurrent change.*
+
+query I
+SELECT count(*) FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE key = 'conflicts_ns.t__conflict_once';
+----
+0
 
 statement ok
 CREATE TABLE n.conflicts_ns.t__conflict_once AS SELECT 7 AS i;
@@ -52,15 +59,28 @@ SELECT i FROM n.conflicts_ns.t__conflict_once;
 ----
 7
 
+# An append that Nessie answers with 409 is retried on top of the new head, without help
+statement ok
+CREATE TABLE n.conflicts_ns.t__conflict_on_update AS SELECT 1 AS i;
+
+statement ok
+SET VARIABLE commit_requests = (SELECT count(*) FROM read_json('http://127.0.0.1:19140/__mock/requests') WHERE path LIKE '%/history/commit');
+
+statement ok
+INSERT INTO n.conflicts_ns.t__conflict_on_update VALUES (2);
+
+query I
+SELECT sum(i) FROM n.conflicts_ns.t__conflict_on_update;
+----
+3
+
 query I
 SELECT count(*) - getvariable('commit_requests') FROM read_json('http://127.0.0.1:19140/__mock/requests') WHERE path LIKE '%/history/commit';
 ----
 2
 
-query I
-SELECT count(DISTINCT seq) FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE key = 'conflicts_ns.t__conflict_once';
-----
-1
+statement ok
+DROP TABLE n.conflicts_ns.t__conflict_on_update;
 
 # A table dropped by another connection can't be committed to
 statement ok con1

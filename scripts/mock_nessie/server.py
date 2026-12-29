@@ -73,6 +73,9 @@ class _Handler(BaseHTTPRequestHandler):
             raise NessieError(404, f"Unsupported {method} {path}", "NOT_FOUND")
         except NessieError as error:
             self._send(error.status, error.body())
+        except (BrokenPipeError, ConnectionResetError):
+            # The client stopped reading (read_json probes the size of a response before reading it)
+            return None
         except Exception as error:  # noqa: BLE001 - report any server bug to the client and the log
             server.errors.append(f"{method} {self.path}: {error!r}")
             self._send(500, {"status": 500, "reason": "INTERNAL", "message": repr(error)})
@@ -109,6 +112,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
+    # Concurrent tests open many connections at once; the default backlog of 5 resets some of them
+    request_queue_size = 128
 
     def __init__(self, port, model, require_token, control_token, stop_requested, errors):
         super().__init__(("127.0.0.1", port), _Handler)

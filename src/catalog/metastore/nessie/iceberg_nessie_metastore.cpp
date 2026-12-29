@@ -448,11 +448,11 @@ vector<IcebergNamespace> IcebergNessieMetastore::ListNamespaces(ClientContext &c
 
 IcebergCatalogResult<case_insensitive_map_t<string>>
 IcebergNessieMetastore::LoadNamespaceProperties(ClientContext &context, const IcebergNamespace &ns) {
+	// A namespace created earlier in the same transaction isn't on the branch yet: like the SQL catalog, report the
+	// properties it is created with
 	IcebergNessieContent content;
 	if (!GetContent(context, NamespaceKey(ns), string(), content) || content.type != NAMESPACE) {
-		return IcebergCatalogError(
-		    IcebergCatalogStatus::NOT_FOUND,
-		    ErrorData(ExceptionType::CATALOG, StringUtil::Format("Namespace %s does not exist", ns.ToString())));
+		return NewNamespaceProperties(ns);
 	}
 	auto properties = std::move(content.properties);
 	if (!properties.count("location") && !warehouse.empty()) {

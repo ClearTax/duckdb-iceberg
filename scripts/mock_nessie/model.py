@@ -4,6 +4,7 @@ Every commit stores the full content map, so a read at any hash and the conflict
 containing a fault marker make a commit fail on purpose:
 
 - ``__conflict_once``: the first commit touching the key answers 409 without applying, later ones succeed
+- ``__conflict_on_update``: like ``__conflict_once``, for the first commit that updates existing content
 - ``__reject``: the commit answers 400 without applying
 - ``__fail_after_apply``: the first commit touching the key is applied, then answers 500
 """
@@ -163,6 +164,9 @@ class NessieModel:
             for key in keys:
                 if "__conflict_once" in key[-1] and key not in self.fired:
                     self.fired.add(key)
+                    raise NessieError(409, f"Injected conflict on '{'.'.join(key)}'", "REFERENCE_CONFLICT")
+                if "__conflict_on_update" in key[-1] and key in head_state and ("update", key) not in self.fired:
+                    self.fired.add(("update", key))
                     raise NessieError(409, f"Injected conflict on '{'.'.join(key)}'", "REFERENCE_CONFLICT")
                 if "__reject" in key[-1]:
                     raise NessieError(400, f"Injected rejection of '{'.'.join(key)}'")

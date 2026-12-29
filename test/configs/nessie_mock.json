@@ -160,7 +160,8 @@
 				"test/sql/local/catalog_test_config_setup/catalog_agnostic/schema_properties/schema_properties_update_transaction.test",
 				"test/sql/local/catalog_test_config_setup/catalog_agnostic/transactions/test_multi_table_commit_integrity.test",
 				"test/sql/local/catalog_test_config_setup/catalog_agnostic/transactions/test_namespace_transaction_atomicity.test",
-				"test/sql/local/catalog_test_config_setup/catalog_agnostic/transactions/test_table_updates_in_ctas.test"
+				"test/sql/local/catalog_test_config_setup/catalog_agnostic/transactions/test_table_updates_in_ctas.test",
+				"test/sql/local/catalog_test_config_setup/catalog_agnostic/nested_namespaces/test_nested_namespace_transactions.test"
 			]
 		},
 		{
@@ -173,6 +174,18 @@
 			"reason": "The test disables the local file system, which holds this config's warehouse",
 			"paths": [
 				"test/sql/local/catalog_test_config_setup/catalog_agnostic/create/test_create_local_fs_disabled.test"
+			]
+		},
+		{
+			"reason": "The test counts HTTP POST requests to show that EXPLAIN writes nothing; a Nessie v2 catalog also reads table pointers with POST /trees/{ref}/contents, which keeps keys with '::' out of the URL",
+			"paths": [
+				"test/sql/local/catalog_test_config_setup/catalog_agnostic/create/test_create_table_as_requests.test"
+			]
+		},
+		{
+			"reason": "The test expects REST /transactions/commit requests from every catalog except 'sql'; a Nessie v2 catalog publishes the transaction as one Nessie commit",
+			"paths": [
+				"test/sql/local/catalog_test_config_setup/catalog_agnostic/transactions/test_multi_table_merge_retry.test"
 			]
 		}
 	]
