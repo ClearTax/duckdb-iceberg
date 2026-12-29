@@ -1,0 +1,120 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/nessie_v2/attach.test
+# description: ATTACH options of a Nessie catalog: URI forms, branch checks and authorization
+# group: [nessie_v2]
+
+require-env CATALOG_TEST_CONFIG_SETUP nessie_mock
+
+include test/sql/init_requires
+
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie');
+----
+Missing 'uri' option for a Nessie catalog
+
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140', STAGE_CREATE_TABLES false);
+----
+Unsupported option 'stage_create_tables' for a Nessie catalog
+
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140', PURGE_REQUESTED true);
+----
+'purge_requested' is not supported for a Nessie catalog
+
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140', BRANCH '');
+----
+'branch' cannot be empty
+
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140', BRANCH 'main@0011223344556677');
+----
+must name a branch
+
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140', BRANCH 'no_such_branch');
+----
+Nessie branch 'no_such_branch' does not exist
+
+# A tag can't be committed to
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140', BRANCH 'release_tag');
+----
+is a tag, not a branch
+
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140', AUTHORIZATION_TYPE 'sigv4');
+----
+only 'oauth2' and 'none' are supported
+
+# Every spelling of the server URI reaches the v2 API
+foreach uri http://127.0.0.1:19140 http://127.0.0.1:19140/ http://127.0.0.1:19140/api http://127.0.0.1:19140/api/v1 http://127.0.0.1:19140/api/v2 http://127.0.0.1:19140/iceberg http://127.0.0.1:19140/iceberg/main/
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI '${uri}');
+
+statement ok
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'n';
+
+statement ok
+DETACH n;
+
+endloop
+
+# The token server rejects requests without the token, at ATTACH
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19141');
+----
+<REGEX>:.*Nessie request to branch 'main' returned HTTP 401.*
+
+statement error
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19141', TOKEN 'wrong-token');
+----
+<REGEX>:.*HTTP 401.*
+
+# A bearer token, given directly or in an ICEBERG secret, is sent with every request
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19141', TOKEN 'mock-nessie-token');
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS n.attach_token;
+
+statement ok
+CREATE OR REPLACE TABLE n.attach_token.t AS SELECT 42 AS i;
+
+query I
+SELECT i FROM n.attach_token.t;
+----
+42
+
+statement ok
+DETACH n;
+
+statement ok
+CREATE SECRET nessie_token (TYPE ICEBERG, TOKEN 'mock-nessie-token');
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19141', SECRET 'nessie_token');
+
+query I
+SELECT i FROM n.attach_token.t;
+----
+42
+
+statement ok
+DROP TABLE n.attach_token.t;
+
+statement ok
+DROP SCHEMA n.attach_token;
+
+statement ok
+DETACH n;
+
+# A read-only attach can read but not write
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140', READ_ONLY);
+
+statement error
+CREATE SCHEMA n.attach_read_only;
+----
+read-only

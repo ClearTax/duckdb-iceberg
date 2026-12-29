@@ -1,0 +1,105 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/nessie_v2/listing.test
+# description: Listing a Nessie catalog follows the pages of the entries API, and keeps names with '.' and '::'
+# group: [nessie_v2]
+
+require-env CATALOG_TEST_CONFIG_SETUP nessie_mock
+
+require json
+
+include test/sql/init_requires
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140');
+
+statement ok
+CREATE SCHEMA n.listing_ns;
+
+# The mock answers two entries per page, so five tables take three pages
+loop i 0 5
+
+statement ok
+CREATE TABLE n.listing_ns."t::${i}" AS SELECT ${i} AS i;
+
+endloop
+
+statement ok
+CREATE TABLE n.listing_ns."dotted.name" AS SELECT 5 AS i;
+
+statement ok
+DETACH n;
+
+statement ok
+SET VARIABLE base_requests = (SELECT max(seq) FROM read_json('http://127.0.0.1:19140/__mock/requests'));
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140');
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'n' AND schema_name = 'listing_ns' ORDER BY ALL;
+----
+dotted.name
+t::0
+t::1
+t::2
+t::3
+t::4
+
+query I
+SELECT count(*) > 0 FROM read_json('http://127.0.0.1:19140/__mock/requests')
+WHERE seq > getvariable('base_requests') AND path LIKE '%/entries' AND query['page-token'] IS NOT NULL;
+----
+true
+
+query I
+SELECT sum(i) FROM n.listing_ns."dotted.name";
+----
+5
+
+# Nested namespaces: the listing of a namespace holds only its direct children
+statement ok
+CREATE SCHEMA n."listing_ns.inner";
+
+statement ok
+CREATE TABLE n."listing_ns.inner".deep AS SELECT 42 AS i;
+
+statement ok
+DETACH n;
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140');
+
+query I
+SELECT i FROM n."listing_ns.inner".deep;
+----
+42
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'n' AND schema_name = 'listing_ns';
+----
+6
+
+# Views are not supported in a Nessie catalog yet
+statement error
+CREATE VIEW n.listing_ns.v AS SELECT 1 AS i;
+----
+<REGEX>:.*[Vv]iew.*
+
+# Clean up
+statement ok
+DROP TABLE n."listing_ns.inner".deep;
+
+statement ok
+DROP SCHEMA n."listing_ns.inner";
+
+loop i 0 5
+
+statement ok
+DROP TABLE n.listing_ns."t::${i}";
+
+endloop
+
+statement ok
+DROP TABLE n.listing_ns."dotted.name";
+
+statement ok
+DROP SCHEMA n.listing_ns;

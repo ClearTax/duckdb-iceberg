@@ -5,6 +5,7 @@
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/common/types/value.hpp"
 
+#include "catalog/metastore/nessie/iceberg_nessie_metastore.hpp"
 #include "catalog/metastore/sql/iceberg_sql_metastore.hpp"
 #include "catalog/iceberg_catalog.hpp"
 #include "catalog/rest/iceberg_rest_backend.hpp"
@@ -104,7 +105,8 @@ unique_ptr<IcebergCatalogBackend> CreateRestBackend(IcebergAttachInput &input) {
 
 const IcebergCatalogTypeEntry CATALOG_TYPES[] = {{"rest", CreateRestBackend},
                                                  {"sql", IcebergSqlMetastore::CreateBackend},
-                                                 {"jdbc", IcebergSqlMetastore::CreateBackend}};
+                                                 {"jdbc", IcebergSqlMetastore::CreateBackend},
+                                                 {"nessie", IcebergNessieMetastore::CreateBackend}};
 
 //! Takes the CATALOG_TYPE option out of the ATTACH options, and returns the backend factory it selects (REST by
 //! default)

@@ -1,0 +1,152 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/nessie_v2/commits.test
+# description: What a Nessie catalog commits: one Nessie commit per transaction, the content fields, renames
+# group: [nessie_v2]
+
+require-env CATALOG_TEST_CONFIG_SETUP nessie_mock
+
+require json
+
+include test/sql/init_requires
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140');
+
+statement ok
+CREATE SCHEMA n.commits_ns;
+
+statement ok
+CREATE TABLE n.commits_ns."a::events" (id INTEGER);
+
+statement ok
+CREATE TABLE n.commits_ns."b.lines" (id INTEGER);
+
+statement ok
+SET VARIABLE base_seq = (SELECT max(seq) FROM read_json('http://127.0.0.1:19140/__mock/commits'));
+
+# A namespace, a new table and updates of two tables: one Nessie commit with four operations
+statement ok
+BEGIN;
+
+statement ok
+CREATE SCHEMA n.commits_ns2;
+
+statement ok
+INSERT INTO n.commits_ns."a::events" VALUES (1);
+
+statement ok
+INSERT INTO n.commits_ns."b.lines" VALUES (1);
+
+statement ok
+CREATE TABLE n.commits_ns2.c AS SELECT 3 AS id;
+
+statement ok
+COMMIT;
+
+query II
+SELECT count(DISTINCT seq), count(*) FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE seq > getvariable('base_seq');
+----
+1	4
+
+query III
+SELECT type, key, content_type FROM read_json('http://127.0.0.1:19140/__mock/commits')
+WHERE seq > getvariable('base_seq') ORDER BY key;
+----
+PUT	commits_ns.a::events	ICEBERG_TABLE
+PUT	commits_ns.b.lines	ICEBERG_TABLE
+PUT	commits_ns2	NAMESPACE
+PUT	commits_ns2.c	ICEBERG_TABLE
+
+# The commit message names the changed entries
+query I
+SELECT DISTINCT message FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE seq > getvariable('base_seq');
+----
+DuckDB commit: commits_ns.a::events, commits_ns.b.lines, commits_ns2, commits_ns2.c
+
+# Nessie records the snapshot next to the pointer, and the pointer is the metadata file DuckDB wrote
+query I
+SELECT snapshot_id = (SELECT snapshot_id FROM iceberg_snapshots(n.commits_ns."a::events") ORDER BY timestamp_ms DESC LIMIT 1)
+FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE seq > getvariable('base_seq') AND key = 'commits_ns.a::events';
+----
+true
+
+query I
+SELECT metadata_location LIKE '%/metadata/%.metadata.json' FROM read_json('http://127.0.0.1:19140/__mock/commits')
+WHERE seq > getvariable('base_seq') AND key = 'commits_ns2.c';
+----
+true
+
+# An updated table keeps its Nessie content id
+query I
+SELECT count(DISTINCT content_id) FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE key = 'commits_ns.a::events';
+----
+1
+
+# A rename deletes the old key and puts the same content, with its id, under the new one
+statement ok
+SET VARIABLE base_seq = (SELECT max(seq) FROM read_json('http://127.0.0.1:19140/__mock/commits'));
+
+statement ok
+ALTER TABLE n.commits_ns."b.lines" RENAME TO "b.lines_renamed";
+
+query II
+SELECT type, key FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE seq > getvariable('base_seq') ORDER BY type, key;
+----
+DELETE	commits_ns.b.lines
+PUT	commits_ns.b.lines_renamed
+
+query I
+SELECT (SELECT DISTINCT content_id FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE key = 'commits_ns.b.lines' AND type = 'PUT')
+     = (SELECT content_id FROM read_json('http://127.0.0.1:19140/__mock/commits') WHERE key = 'commits_ns.b.lines_renamed');
+----
+true
+
+query I
+SELECT sum(id) FROM n.commits_ns."b.lines_renamed";
+----
+1
+
+# Namespace properties are stored on the Nessie namespace content and survive a re-attach
+statement ok
+FROM set_iceberg_schema_properties(n.commits_ns2, {'owner': 'duckdb', 'tier': 'gold'});
+
+statement ok
+FROM remove_iceberg_schema_properties(n.commits_ns2, ['tier']);
+
+statement ok
+DETACH n;
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140');
+
+query II
+SELECT key, value FROM iceberg_schema_properties(n.commits_ns2) WHERE key IN ('owner', 'tier') ORDER BY key;
+----
+owner	duckdb
+
+# A namespace with tables can't be dropped
+statement error
+DROP SCHEMA n.commits_ns2;
+----
+not empty
+
+# Clean up
+statement ok
+DROP TABLE n.commits_ns2.c;
+
+statement ok
+DROP SCHEMA n.commits_ns2;
+
+statement ok
+DROP TABLE n.commits_ns."a::events";
+
+statement ok
+DROP TABLE n.commits_ns."b.lines_renamed";
+
+statement ok
+DROP SCHEMA n.commits_ns;
+
+# Dropping what isn't there fails before anything is sent
+statement error
+DROP SCHEMA n.commits_ns;
+----
+<REGEX>:.*(does not exist|not found).*

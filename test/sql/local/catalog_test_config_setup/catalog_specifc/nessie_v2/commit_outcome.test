@@ -1,0 +1,78 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/nessie_v2/commit_outcome.test
+# description: A Nessie commit that failed or whose response was lost is checked against the branch
+# group: [nessie_v2]
+
+require-env CATALOG_TEST_CONFIG_SETUP nessie_mock
+
+include test/sql/init_requires
+
+statement ok
+ATTACH '.catalogs/nessie_mock/warehouse' AS n (TYPE ICEBERG, CATALOG_TYPE 'nessie', URI 'http://127.0.0.1:19140');
+
+statement ok
+CREATE SCHEMA n.outcome_ns;
+
+# Nessie applied the commit and then answered 500: the pointer shows it was applied
+statement ok
+CREATE TABLE n.outcome_ns.t__fail_after_apply AS SELECT 1 AS i;
+
+query I
+SELECT sum(i) FROM n.outcome_ns.t__fail_after_apply;
+----
+1
+
+# Nessie refused the commit (400): nothing was applied, and the error says why
+statement error
+CREATE TABLE n.outcome_ns.t__reject AS SELECT 1 AS i;
+----
+<REGEX>:.*Nessie rejected the commit on branch 'main' \(HTTP 400\).*Injected rejection.*
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'n' AND schema_name = 'outcome_ns' AND table_name = 't__reject';
+----
+0
+
+statement ok
+CREATE TABLE n.outcome_ns.t AS SELECT 1 AS i;
+
+# The commit was applied but the client lost the response
+statement ok
+SET iceberg_test_metastore_commit_fault = 'lose_response';
+
+statement ok
+INSERT INTO n.outcome_ns.t VALUES (2);
+
+statement ok
+RESET iceberg_test_metastore_commit_fault;
+
+query I
+SELECT sum(i) FROM n.outcome_ns.t;
+----
+3
+
+# The response was lost and Nessie can't be read back: the outcome is unknown
+statement ok
+SET iceberg_test_metastore_commit_fault = 'unreachable';
+
+statement error
+INSERT INTO n.outcome_ns.t VALUES (4);
+----
+commit state unknown
+
+statement ok
+RESET iceberg_test_metastore_commit_fault;
+
+# It was in fact applied, and the files it references were kept
+query I
+SELECT sum(i) FROM n.outcome_ns.t;
+----
+7
+
+statement ok
+DROP TABLE n.outcome_ns.t;
+
+statement ok
+DROP TABLE n.outcome_ns.t__fail_after_apply;
+
+statement ok
+DROP SCHEMA n.outcome_ns;
