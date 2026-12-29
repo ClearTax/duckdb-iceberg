@@ -11,6 +11,7 @@ add_library(
   iceberg_catalog_backend.cpp
   iceberg_catalog_lookup.cpp
   iceberg_catalog_types.cpp
+  iceberg_commit_times.cpp
   iceberg_schema_set.cpp
   iceberg_table_prefetch.cpp
   iceberg_table_set.cpp)

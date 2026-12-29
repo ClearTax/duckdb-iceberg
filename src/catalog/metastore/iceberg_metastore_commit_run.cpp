@@ -4,6 +4,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/logging/logger.hpp"
 
+#include "catalog/iceberg_commit_times.hpp"
 #include "catalog/metastore/iceberg_metastore_backend.hpp"
 #include "catalog/transaction/iceberg_client_commit.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
@@ -142,6 +143,15 @@ optional<IcebergCatalogError> IcebergMetastoreCommitRun::Attempt(optional_ptr<Ic
 			return IcebergCatalogError(IcebergCatalogStatus::CONFLICT, std::move(error));
 		}
 		throw;
+	}
+	// Taken after the metastore accepted the commit, so no transaction that began earlier treats it as visible. Kept
+	// out of the attempt: the commit is published, and a version without a record falls back to last-updated-ms.
+	try {
+		auto published = Timestamp::GetCurrentTimestamp();
+		for (auto &entry : attempted_entries) {
+			IcebergCommitTimes::Record(entry.new_location, published);
+		}
+	} catch (std::exception &) { // NOLINT: recording is best-effort
 	}
 	return nullopt;
 }

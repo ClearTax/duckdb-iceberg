@@ -87,8 +87,11 @@ public:
 	IcebergTransactionData &GetOrCreateTransactionData(IcebergTransaction &transaction);
 
 	IcebergEntryId GetEntryId() const;
-	IcebergTableMetadata CreateMetadataFromLog(ClientContext &context, timestamp_ms_t transaction_start_ms,
+	IcebergTableMetadata CreateMetadataFromLog(ClientContext &context, timestamp_t transaction_start,
 	                                           timestamp_ms_t metadata_cutoff_ms) const;
+	//! Whether this table's metadata was already current when the transaction began, so the transaction reads it as
+	//! is. A version this process published is judged by its exact publish time, others by last-updated-ms.
+	bool IsCurrentAtTransactionStart(ClientContext &context) const;
 	// With metadata-log enabled, reconstruct table state at transaction start plus the clock-skew allowance.
 	// Otherwise pin and copy the complete catalog state that was resolved for this transaction.
 	IcebergTable Copy(ClientContext &context) const;
@@ -122,6 +125,9 @@ public:
 	unique_ptr<IcebergTransactionData> transaction_data;
 	//! Owns the validated generation used for identity-based eviction (not a historical metadata identity).
 	shared_ptr<const IcebergLoadedTable> initialization_source;
+	//! The location of the metadata file 'table_metadata' was loaded from, if known. Kept apart from
+	//! 'initialization_source', which a backend without a load cache does not retain.
+	optional<string> metadata_location;
 
 private:
 	void SetLoadTableResult(shared_ptr<const IcebergLoadedTable> load_table_result);
